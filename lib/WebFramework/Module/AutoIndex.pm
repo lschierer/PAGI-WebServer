@@ -38,6 +38,24 @@ sub build ($self) {
       $path = $path->parent if $path->basename eq 'index.md';
       $path = $path->parent if $path->is_file;
 
+      # A controller serving a tree of its own (not pages_dir) names its root
+      # and the URL prefix that tree is mounted under; routes are relative to
+      # THAT root, or a tree outside pages_dir comes out as '/../../Codex/...'.
+      my $base =
+        $controller->can('base_dir')
+        ? path($controller->base_dir)
+        : $self->pages_dir;
+      my $mount = $controller->can('mount') ? $controller->mount // '' : '';
+      $mount =~ s{/+$}{};
+
+      my $route_for = sub ($child) {
+        my $rel = $child->relative($base)->stringify;
+        $rel =~ s/\.md$//;
+        my $route = "$mount/$rel";
+        $route =~ s{/+}{/}g;
+        return $route;
+      };
+
       my @entries;
 
       foreach my $child ($path->children) {
@@ -52,8 +70,7 @@ sub build ($self) {
           $name =~ s/_/ /g;
           $name = join(' ', map { ucfirst lc } split ' ', $name);
 
-          my $route = $child->relative($self->pages_dir);
-          $route = "/$route";
+          my $route = $route_for->($child);
 
           push @entries,
             {
@@ -82,11 +99,7 @@ sub build ($self) {
 
           my $title = $frontmatter->{title}
             || $self->_titleize($child->basename =~ s/\.md$//r);
-          my $basename = $child->basename =~ s/\.md$//r;
-
-          my $route = $child->parent->relative($self->pages_dir);
-          $route = "/$route/$basename";
-          $route =~ s|//|/|g;    # Clean up double slashes
+          my $route = $route_for->($child);
 
           push @entries,
             {
@@ -102,8 +115,7 @@ sub build ($self) {
             };
         }
         elsif ($child->basename =~ /\.(?:pdf|epub|azw3)$/) {
-          my $route = $child->relative($self->pages_dir);
-          $route = "/$route";
+          my $route = $route_for->($child);
 
           my $title = $child->basename(qr/\.(?:pdf|epub|azw3)$/);
           $title =~ s/_/ /g;
@@ -169,7 +181,10 @@ from frontmatter and generating sorted entry lists.
 
 =head2 generate_directory_index($path)
 
-Generates a directory index for the given path. Returns an arrayref of entries,
+Generates a directory index for the given path. Entry paths are routes
+relative to the calling controller's C<base_dir> and prefixed with its
+C<mount>, when the controller has those methods; otherwise relative to
+C<pages_dir> with no prefix. Returns an arrayref of entries,
 each containing:
 
 - title: Display title (from frontmatter or filename)
