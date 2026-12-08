@@ -10,9 +10,18 @@ use LinkCheck::Util qw(canon_url_string);
 use URI;
 use Scalar::Util qw(blessed);
 
-# The fetch and parse task subs build a LinkCheck::Worker; load it here.
+# WRONG (now): LinkCheck/Worker.pm no longer exists, so this require dies as soon
+# as App composes this role. The require only existed so that MCE workers could
+# build a Worker. With no MCE and no Worker class it can go.
 require LinkCheck::Worker;
 
+# HINT: this package variable was how the master handed data to code that ran
+# elsewhere. validate_one runs in the parent (it is only hash lookups, so a child
+# process would cost more than it saves; your own notes record that), and
+# the parent can simply pass what it knows as arguments. You may find a global is
+# no longer needed. If you keep it, note `local` in App::execute only lasts
+# until that sub returns.
+#
 # context slot for data from the master
 our $CTX;
 sub ctx () {$CTX}

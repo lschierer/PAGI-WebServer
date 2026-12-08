@@ -29,6 +29,40 @@ our @LINK_SOURCES = (
   [[{ image => 1 }, ['href', 'xlink:href'],                        1], 'href'],
 );
 
+# HINT (big picture): parsing is the CPU-bound part (~260 ms/page). A Future
+# does NOT help with CPU work: while the parent is inside parse_one it is not
+# serving the loop, so every in-flight fetch stalls. That is the one reason to
+# use child processes in this program.
+#
+# parse_one is already the ideal shape for that: a "pure" function. Everything
+# it needs arrives in $item, and everything it produces is its return value;
+# it touches no shared state. IO::Async::Function's docs ask for exactly this.
+# Two ways to run it, pick one to learn:
+#  (a) IO::Async::Function with max_workers => N. A pool of forked workers that
+#      you $loop->add once. `->call(args => [...])` returns a Future that is done
+#      with the return value. Arguments and results are serialised through a
+#      pipe, so they must be plain data (strings, hashes, arrays), not objects
+#      like URI. This is the closest match to what parse_task did.
+#  (b) $loop->spawn_child (or IO::Async::Process). These start a process per
+#      call and the parent only learns the exit code through on_exit. That is
+#      the right tool for "run a command and see if it worked", but a result
+#      has to travel some other way. That is where Hash::SharedMem fits: the
+#      child writes its result under the URL key and exits, and the parent's
+#      on_exit callback completes a Future, then reads the key. Wrap the
+#      callback in a Future yourself with $loop->new_future ... ->done(...).
+#      Costs to be aware of: one fork per page (~1300), and you must limit how
+#      many run at once or you will fork all of them together.
+# Either way the worker is a fork, so it inherits whatever the parent holds at
+# that moment (open sockets, the UA, the loop). Create the workers early, before
+# the first fetch, and never run the parent's loop inside the child.
+#
+# WRONG (now): parse_task below is the MCE step. It depends on MCE->gather and on
+# LinkCheck::Worker, which has been deleted. Nothing can call it. What it did,
+# in plain terms: for each item, call parse_one on a long-lived object, return
+# the list. In the new design the "long-lived object" is built once per worker
+# in Function's init_code (or per child), and the loop over items disappears,
+# because you make one call per page.
+#
 # NOTE: parse_task is a Step task sub, not a method.
 # It must instantiate something that has parse_one + logger.
 

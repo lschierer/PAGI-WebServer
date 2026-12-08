@@ -9,7 +9,9 @@ use lib "$FindBin::Bin/../lib";
 use Getopt::Long qw(GetOptions);
 use Pod::Usage qw(pod2usage);
 
-use LinkCheck::App;
+require LinkCheck::App;
+use URI;
+use Carp;
 
 my %opt = (
   workers          => 8,
@@ -41,6 +43,10 @@ GetOptions(
 pod2usage(1) if $opt{help};
 pod2usage("--msg=--start is required", 2) unless $opt{start};
 
+if( exists $opt{'start'}) {
+  my $u = URI->new($opt{start});
+  $opt{start} = $u;
+}
 
 my $checker = LinkCheck::App->new(%opt);
 my $exit = $checker->execute;

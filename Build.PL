@@ -28,6 +28,7 @@ my $builder = Module::Build->new(
     'Gears'                     => '0.105',
     'GraphViz'                 => 0,
     'GraphViz2'                => 0,
+    'Hash::SharedMem'          => 0,
     'HTML::FromANSI'           => 0,
     'HTML::Element'            => 0,
     'HTML::HTML5::Entities'    => 0,

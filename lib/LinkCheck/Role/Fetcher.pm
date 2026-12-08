@@ -5,12 +5,25 @@ use utf8::all;
 
 use Mooish::Base -role;
 
+
 use Future;
 use IO::Async::Loop;
 use Net::Async::HTTP;
 use Scalar::Util qw(blessed);
 use URI;
 
+
+
+# HINT (big picture for this file): fetching is the part that does NOT need
+# child processes. A fetch spends nearly all its time waiting on the network,
+# and one process with one IO::Async::Loop can have hundreds of requests waiting
+# at once. MCE needed 8 processes for that; you need 1. Keep fetching in the
+# parent. Only CPU-heavy work (parsing, see Parser.pm) is worth a child process.
+#
+# Futures never run by themselves. A Future is a promise; only the loop makes
+# progress. So a program has exactly ONE place that says "run the loop until
+# this top-level Future is done" (e.g. $loop->await($f) or $f->get), and
+# everything else just builds Futures and chains them with then/catch/etc.
 sub _loop {
   state $loop;
   $loop //= IO::Async::Loop->new;
@@ -26,6 +39,13 @@ sub _ua ($self) {
       'Mozilla/5.0 (compatible; LinkChecker/1.0; +https://github.com)',
     timeout                  => 120,    # increased for slow pages
     max_redirects            => 5,
+    # HINT: this limit is per Net::Async::HTTP object. Under MCE there were 8
+    # workers, each with its own UA, so the crawl had up to 8 connections to the
+    # site. With ONE UA in ONE process, a limit of 1 means every request to the
+    # site is queued behind the previous one, i.e. a serial crawl (your notes
+    # recorded ~12 minutes for that). To keep the old politeness level, the
+    # number here should come from --workers. That is your call (it is a
+    # politeness decision), but be aware of what 1 does now.
     max_connections_per_host => 1,
     pipeline                 => 0,
     stall_timeout            => 60,     # increased for slow pages
@@ -36,18 +56,28 @@ sub _ua ($self) {
   return $ua;
 }
 
-sub fetch_task ($mce, $chunk_ref, $chunk_id) {
+# WRONG / LEFTOVER: fetch_task is the MCE "task sub" with half of the MCE removed.
+#  * Nothing calls it any more.
+#  * It takes ONE url but is named and shaped like a batch processor.
+#  * The while loop with loop_once(0.01) is a hand-written Future->wait_all that
+#    polls. Polling is the thing the Future approach exists to remove. It also
+#    runs the loop from inside a method, which breaks as soon as anything else
+#    (the App, a parse call) is also driving the loop.
+#  * `$_->get` on a failed Future throws. That is safe here only because
+#    fetch_one turns every failure into a done result (see below).
+# What replaces it: App asks fetch_one for a Future per URL and combines them
+# (see the roadmap in App.pm). You can probably delete this sub.
+sub fetch_task ($worker, $url) {
 
-  state $worker_obj = LinkCheck::Worker->new();
-
+  $worker->logger->debug(sprintf('fetch task starting url is "%s"', $url));
   my @futures;
-  for my $url (@$chunk_ref) {
-    push @futures, $worker_obj->fetch_one($url);
-  }
+  push @futures, $worker->fetch_one($url);
 
+  $worker->logger->debug(sprintf('there are %d futures after pushing the starting url', scalar(@futures)));
+  
   my @results;
   while (@futures) {
-    $worker_obj->_loop->loop_once(0.01);
+    $worker->_loop->loop_once(0.01);
 
     my @ready = grep { $_->is_ready } @futures;
     @futures = grep { !$_->is_ready } @futures;
@@ -55,7 +85,7 @@ sub fetch_task ($mce, $chunk_ref, $chunk_id) {
     push @results, map { $_->get } @ready;
   }
 
-  MCE->gather(\@results);
+  return \@results;
 }
 
 # Bodies at least this big, on a response nobody will read, are not worth
@@ -74,6 +104,17 @@ sub _body_wanted ($response) {
 
 # GET $u. Resolves with the response, whose content is filled in only when
 # _body_wanted. Status, headers and the final request are always present.
+# RIGHT: this is a good use of Futures. wait_any finishes when the FIRST of the
+# two finishes and cancels the other, so finishing $header_f early cancels the
+# transfer. Do keep that cancel behaviour in mind when you change anything here.
+# RIGHT: deferring the cancel with loop->later (cancelling inside on_header
+# gives "Spurious on_read of connection while idle") is the correct way to avoid closing a connection from inside
+# its own read handler.
+# HINT: `Future->new` makes a plain Future. A plain Future cannot be waited on:
+# calling ->get on a pending one dies with "does not provide an ->await method".
+# $loop->new_future makes one that knows how to run the loop. $header_f is
+# only ever completed by the loop so this is fine today, but remember it if you
+# ever call ->get on a Future you built yourself.
 sub _get ($self, $u) {
   my $header_f  = Future->new;
   my $request_f = $self->_ua->do_request(
@@ -100,6 +141,22 @@ sub _get ($self, $u) {
   return Future->wait_any($request_f, $header_f);
 }
 
+# RIGHT: retry with `delay_future` is the correct async way to "sleep". Never
+# call sleep() (App.pm imports Time::HiRes::sleep): it would freeze the whole
+# loop, and with it every other request in flight.
+# RIGHT: because the catch handler returns a normal result, the Future returned
+# here does not fail, so a caller combining many of these with wait_all/needs_all
+# will not lose the other fetches because of one bad page.
+# HINT: the `then` and `catch` callbacks here return plain hashes, which this
+# version of Future tolerates, but the documented contract is "return a Future".
+# Returning Future->done($res) makes the intent clear and survives upgrades.
+# HINT (subtle): the catch sits AFTER the then, so an exception thrown by
+# get_handler (e.g. in decoded_content) is treated like a network error and
+# retried. Is that what you want? Try putting the catch where it only sees
+# failures of _get.
+# HINT (memory): $res->{body} is ~540KB for HTML. Once a page is handed to the
+# parser, nothing should keep the body alive; ~1200 of them is the ~870MB cache
+# you measured before.
 sub fetch_one ($self, $url, $attempt = 0) {
   my $max_retries = 2;
   my $u           = blessed($url) && $url->isa('URI') ? $url : URI->new($url);

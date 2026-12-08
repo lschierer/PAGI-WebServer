@@ -27,6 +27,11 @@ has field _logfile => (
   },
 );
 
+# HINT: this is built lazily in whichever process first calls ->logger. If that
+# is the parent, forked children inherit the open file handle (append mode with
+# autoflush, so lines from different processes interleave but are not torn).
+# If the first call happens inside a child, each child builds its own. Decide
+# which you want and check that debug lines from the children reach the file.
 has logger => (
   is      => 'ro',
   default => sub {
@@ -39,7 +44,7 @@ has logger => (
         minlevel    => "emergency",
         autoflush   => 1,
         utf8        => 1,
-        debug_trace => 1,
+        debug_trace => 0,
       }
     );
     return $log;
