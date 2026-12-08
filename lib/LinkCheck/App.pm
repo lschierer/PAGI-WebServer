@@ -110,7 +110,7 @@ sub execute ($self) {
 
     for my $page (@flat) {
       for my $u (@{ $page->{discovered_internal} // [] }) {
-        my $canon = canon_uri($u)->as_string;
+        my $canon = canon_url_string($u);
         next if $seen{$canon}++;
         push @pending, $canon;
       }
@@ -123,8 +123,10 @@ sub execute ($self) {
     ));
   }
 
-  # set context for the duration of this mce_step call
-  my $page_index = MCE::Shared->hash();
+  # Validation is a lookup per link against data the master already holds, so
+  # it runs here with plain hashes: handing the lookups to MCE workers meant an
+  # IPC round trip per link through MCE::Shared.
+  my %page_index;
   for my $p (@all_page_summaries) {
     my $url = $p->{url} // next;
     $url = canon_url_string($url);
@@ -138,33 +140,19 @@ sub execute ($self) {
     }
 
     # Store what you need for validation
-    $page_index->set(
-      $url,
-      {
-        ok          => $p->{ok} ? 1 : 0,
-        http_status => 0+ ($p->{http_status} // 0),
-      }
-    );
+    $page_index{$url} = {
+      ok          => $p->{ok} ? 1 : 0,
+      http_status => 0+ ($p->{http_status} // 0),
+    };
   }
-  my $known_pages = MCE::Shared->hash();
-  $known_pages->set($_, 1) for keys %seen;
   local $LinkCheck::Role::Validator::CTX = {
-    known_pages => $known_pages,
-    page_index  => $page_index,
-    # anchors_by_page => $anchors_by_page,
+    known_pages => \%seen,
+    page_index  => \%page_index,
   };
 
   # Final validation pass (anchors, cross-page checks, etc.)
-  my @validation_out = mce_step {
-    task_name   => ['Validate'],
-    max_workers => [$self->workers],
-    },
-    \&LinkCheck::Role::Validator::validate_task,
-    \@all_page_summaries;
+  my @final = map { $self->validate_one($_) } @all_page_summaries;
 
-  my @final = map { ref($_) eq 'ARRAY' ? @$_ : $_ } @validation_out;
-
-# Generate report from @final (or from master-owned state you updated during merges)
   $self->_done(\@final);
 
 }

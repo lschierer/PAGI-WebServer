@@ -46,8 +46,13 @@ sub canon_uri ($u) {
   return $uri;
 }
 
+# The crawl asks for the canonical form of the same few thousand URLs over and
+# over (every page links to the nav, the footer, ...), and building a URI object
+# for each is the expensive part. The result depends only on the string form.
 sub canon_url_string ($uri) {
-  return canon_uri($uri)->as_string;
+  state %cache;
+  my $key = "$uri";
+  return $cache{$key} //= canon_uri($uri)->as_string;
 }
 
 sub normalize_url_string ($uri) {

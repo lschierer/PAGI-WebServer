@@ -10,29 +10,17 @@ use LinkCheck::Util qw(canon_url_string);
 use URI;
 use Scalar::Util qw(blessed);
 
-# NOTE: parse_task is a Step task sub, not a method.
-# It must instantiate something that has parse_one + logger.
+# The fetch and parse task subs build a LinkCheck::Worker; load it here.
 require LinkCheck::Worker;
 
 # context slot for data from the master
 our $CTX;
 sub ctx () {$CTX}
 
-sub validate_task ($mce, $chunk_ref, $chunk_id) {
-  state $worker_obj = LinkCheck::Worker->new();
-
-  my @results;
-  for my $item (@$chunk_ref) {
-    push @results, $worker_obj->validate_one($item);
-  }
-
-  MCE->gather(\@results);
-}
-
 sub validate_one($self, $item) {
   my $ctx         = LinkCheck::Role::Validator::ctx();
-  my $known_pages = $ctx->{known_pages};                 # MCE::Shared::Hash
-  my $page_index  = $ctx->{page_index};                  # MCE::Shared::Hash
+  my $known_pages = $ctx->{known_pages};                 # plain hashref
+  my $page_index  = $ctx->{page_index};                  # plain hashref
 
   my $source_url = $item->{url} // '(unknown)';
 
@@ -61,14 +49,14 @@ sub validate_one($self, $item) {
       next;
     }
 
-    unless ($known_pages->get($canon)) {
+    unless ($known_pages->{$canon}) {
       $self->logger->debug(
         "Link $link marked broken: not in known_pages (canon: $canon)");
       push @{ $entry->{broken_internal_links} }, $link;
       next;
     }
 
-    my $t = $page_index->get($canon);
+    my $t = $page_index->{$canon};
     unless ($t && ref($t) eq 'HASH') {
       $self->logger->debug(
         "Link $link marked broken: missing page_index entry (canon: $canon)");

@@ -12,6 +12,23 @@ use URI;
 use Scalar::Util   qw(blessed);
 use HTML::Entities qw(decode_entities);
 
+# Link sources, in the order they are reported. Each is [ matcher, attribute ].
+# A matcher is [ \%tags, \@required_attrs, $needs_svg_ancestor ]: an element
+# matches when its tag is one of %tags, it has ANY of the required attributes
+# and, where flagged, it sits inside an <svg>. This is what the CSS selectors
+#   a[href], area[href] | img[src], iframe[src], script[src], source[src]
+#   link[href] | object[data] | svg (a|use|image)[href] / [xlink:href]
+# used to express; one tree walk replaces a dozen selector passes over the page.
+our @LINK_SOURCES = (
+  [[{ a => 1, area => 1 },                               ['href'], 0], 'href'],
+  [[{ img => 1, iframe => 1, script => 1, source => 1 }, ['src'],  0], 'src'],
+  [[{ link => 1 },                                       ['href'], 0], 'href'],
+  [[{ object => 1 },                                     ['data'], 0], 'data'],
+  [[{ a => 1 },     ['href', 'xlink:href'],                        1], 'href'],
+  [[{ use => 1 },   ['href', 'xlink:href'],                        1], 'href'],
+  [[{ image => 1 }, ['href', 'xlink:href'],                        1], 'href'],
+);
+
 # NOTE: parse_task is a Step task sub, not a method.
 # It must instantiate something that has parse_one + logger.
 
@@ -70,45 +87,35 @@ sub parse_one ($self, $item) {
 
   my (@internal, @external, @anchor_refs, @anchors);
 
+  # _classify_and_record is a pure function of the raw attribute value for a
+  # given page, and the same URL is typically referenced many times on a page
+  # (nav, footer, repeated links). Classify each distinct value once.
+  my %seen_raw;
+  my $record = sub ($raw) {
+    return if $seen_raw{$raw}++;
+    _classify_and_record($self, $url, $base_url, $raw, $base_host, \@internal,
+      \@external, \@anchor_refs);
+  };
+
   my $dom;
   eval { $dom = Mojo::DOM58->new($body); 1 } or $dom = undef;
 
   if ($dom) {
-    # anchors on this page
-    for my $e ($dom->find('[id]')->each) {
-      my $id = $e->{id};
-      push @anchors, $id if defined $id && length $id;
-    }
-    for my $e ($dom->find('a[name]')->each) {
-      my $name = $e->{name};
-      push @anchors, $name if defined $name && length $name;
-    }
+    my ($ids, $names, $matched) = _walk_dom($dom->tree);
+    push @anchors, @$ids, @$names;
 
-    my @attrs = (
-      ['a[href], area[href]'                             => 'href'],
-      ['img[src], iframe[src], script[src], source[src]' => 'src'],
-      ['link[href]'                                      => 'href'],
-      ['object[data]'                                    => 'data'],
-      ['svg a[href], svg a[xlink\:href]'                 => 'href'],
-      ['svg use[href], svg use[xlink\:href]'             => 'href'],
-      ['svg image[href], svg image[xlink\:href]'         => 'href'],
-    );
-
-    for my $spec (@attrs) {
-      my ($sel, $attr) = @$spec;
-      for my $e ($dom->find($sel)->each) {
-        my $raw = $e->{$attr};
-        next unless defined $raw && length $raw;
-        _classify_and_record($self, $url, $base_url, $raw, $base_host, \@internal,
-          \@external, \@anchor_refs);
+    # Same order as before: per link source, first its own attribute on every
+    # matching element, then xlink:href on every matching element.
+    for my $i (0 .. $#LINK_SOURCES) {
+      my $attr  = $LINK_SOURCES[$i][1];
+      my $elems = $matched->[$i];
+      for my $attrs (@$elems) {
+        my $raw = $attrs->{$attr};
+        $record->($raw) if defined $raw && length $raw;
       }
-
-      # explicitly handle xlink:href attr when present
-      for my $e ($dom->find($sel)->each) {
-        my $raw = $e->{'xlink:href'};
-        next unless defined $raw && length $raw;
-        _classify_and_record($self, $url, $base_url, $raw, $base_host, \@internal,
-          \@external, \@anchor_refs);
+      for my $attrs (@$elems) {
+        my $raw = $attrs->{'xlink:href'};
+        $record->($raw) if defined $raw && length $raw;
       }
     }
   }
@@ -116,8 +123,7 @@ sub parse_one ($self, $item) {
   # Regex fallback — decode HTML entities so that e.g. &#39; doesn't get
   # misinterpreted as a URI fragment separator by URI->new.
   for my $raw (_scan_html_for_urls($body)) {
-    _classify_and_record($self, $url, $base_url, decode_entities($raw), $base_host,
-      \@internal, \@external, \@anchor_refs);
+    $record->(decode_entities($raw));
   }
 
   # Dedupe
@@ -143,6 +149,51 @@ sub parse_one ($self, $item) {
   return $out;
 }
 
+# One pass over the DOM tree (Mojo::DOM58 layout: ['root', @kids] and
+# ['tag', $name, \%attrs, $parent, @kids]). Returns the [id] values, the
+# a[name] values, and for each @LINK_SOURCES entry the attribute hashes of the
+# elements matching it, all in document order.
+sub _walk_dom ($tree) {
+  my (@ids, @names, @matched);
+  push @matched, [] for @LINK_SOURCES;
+
+  my @stack = ([$tree, 0]);
+  while (my $entry = pop @stack) {
+    my ($node, $in_svg) = @$entry;
+    my $type = $node->[0];
+
+    if ($type eq 'tag') {
+      my ($name, $attrs) = @$node[1, 2];
+      $attrs //= {};
+
+      if (exists $attrs->{id}) {
+        my $id = $attrs->{id};
+        push @ids, $id if defined $id && length $id;
+      }
+      if ($name eq 'a' && exists $attrs->{name}) {
+        my $n = $attrs->{name};
+        push @names, $n if defined $n && length $n;
+      }
+
+      for my $i (0 .. $#LINK_SOURCES) {
+        my ($tags, $need, $svg) = @{ $LINK_SOURCES[$i][0] };
+        next unless $tags->{$name};
+        next if $svg && !$in_svg;
+        next unless grep { exists $attrs->{$_} } @$need;
+        push @{ $matched[$i] }, $attrs;
+      }
+
+      my $child_svg = $in_svg || $name eq 'svg' ? 1 : 0;
+      push @stack, map { [$_, $child_svg] } reverse @$node[4 .. $#$node];
+    }
+    elsif ($type eq 'root') {
+      push @stack, map { [$_, 0] } reverse @$node[1 .. $#$node];
+    }
+  }
+
+  return (\@ids, \@names, \@matched);
+}
+
 # The attributes the DOM pass may have missed (markup it could not parse). Not the contents of <script> and <style>:
 # they are code, not markup, and code like `let data = JSON.parse($('x'))` reads as an attribute to the pattern below,
 # which then reports "JSON.parse($(" as a link. Their opening tags are kept, so a <script src=...> is still seen.
@@ -164,8 +215,8 @@ sub _scan_html_for_urls ($html) {
   return @out;
 }
 
-sub _classify_and_record ($self, $page_url, $base_url, $raw, $base_host, $internal_ref,
-  $external_ref, $anchor_refs_ref) {
+sub _classify_and_record ($self, $page_url, $base_url, $raw, $base_host,
+  $internal_ref, $external_ref, $anchor_refs_ref) {
   return if $raw =~ m{^(?:mailto:|tel:|javascript:|data:)}i;
 
   # Pure same-page fragment
